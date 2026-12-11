@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Procedure Code List",
+  "type": "object",
+  "required": [
+    "metadata",
+    "columns",
+    "entries"
+  ],
+  "properties": {
+    "metadata": {
+      "type": "object",
+      "required": [
+        "therapy_area",
+        "device_series",
+        "country_mode",
+        "lifecycle",
+        "last_updated"
+      ],
+      "properties": {
+        "therapy_area": {
+          "type": "string"
+        },
+        "device_series": {
+          "type": "string"
+        },
+        "country_mode": {
+          "type": "string",
+          "enum": [
+            "multi"
+          ]
+        },
+        "template_version": {
+          "type": "string"
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": [
+            "Draft",
+            "In Review",
+            "Released"
+          ]
+        },
+        "owner": {
+          "type": "string"
+        },
+        "reviewer": {
+          "type": "string"
+        },
+        "last_released": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "next_review_due": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "last_updated": {
+          "type": "string",
+          "format": "date"
+        },
+        "source_workbook": {
+          "type": "string"
+        },
+        "source_sheet": {
+          "type": "string"
+        },
+        "change_summary": {
+          "type": "string"
+        }
+      }
+    },
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 10
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "Therapy Area",
+          "Device Series",
+          "Country",
+          "CodeType",
+          "Code",
+          "Description",
+          "Last Updated",
+          "Analyst"
+        ],
+        "properties": {
+          "Client Name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Therapy Area": {
+            "type": "string"
+          },
+          "Device Series": {
+            "type": "string"
+          },
+          "Country": {
+            "type": "string"
+          },
+          "Region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Taxonomy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T1_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T1": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T2_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T2": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T3_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T3": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T4_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T4": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T5_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T5": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T6_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T6": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T7_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T7": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T8_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T8": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T9_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T9": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T10_Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "T10": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Count": {
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "Group": {
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "Logic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "CodeType": {
+            "type": "string"
+          },
+          "Code": {
+            "type": "string"
+          },
+          "Co.de": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Modifier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Description": {
+            "type": "string"
+          },
+          "Comments": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "Last Updated": {
+            "type": "string",
+            "format": "date"
+          },
+          "Analyst": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

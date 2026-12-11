@@ -1,0 +1,20 @@
+# Path where the app reads/writes the canonical repository. Point this to your
+# local path that is synced to the SharePoint library (via OneDrive), e.g.:
+#   C:/Users/<you>/OneDrive - Clarivate/Consolidated M360 Code List/Repository
+DATA_ROOT: 'C:\Users\U6065175\Clarivate Analytics\DRG Sharing AMERS - Consolidated M360 Code List\Repository'
+
+# Optional: HTTP-triggered Power Automate flow URL, to run post-release steps
+# (create/overwrite files in SharePoint, snapshots, metadata stamping, emails).
+POST_RELEASE_FLOW_URL: "https://default127fa96e00b4429e95f972c2828437.a4.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/4ef861596b4647f494aef11926489ef8/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=KUTwDV3BKhHN5LLOG0nVmyewYSLwqpTNLx6dUa9JVNU"
+
+# Authentication mode for the HTTP-triggered flow.
+#   none   -> no auth header
+#   bearer -> send Authorization: Bearer <BEARER_TOKEN>
+AUTH_MODE: "none"
+BEARER_TOKEN: ""
+
+# Optional shared secret header for legacy 'Anyone' flows.
+FLOW_SHARED_SECRET: ""
+
+TIMEOUT_SECONDS: 45
+
