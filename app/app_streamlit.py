@@ -11,9 +11,11 @@ from converter import (ORTHO_TEMPLATE_COLS,
                        df_to_canonical_json,
                        COUNTRY_TO_REGION,
                        to_iso3,
-                       get_region_by_country)
+                       get_region_by_country,
+                       normalize_code)
 
 from repo_manager import new_release, read_json, write_json, ensure_dirs, diff_entries
+from integrity import merge_region, validate_unchanged_regions
 from search_index import build_index
 from analytics import not_refreshed_over_2y, counts_by_country, counts_by_codetype
 
@@ -292,13 +294,19 @@ def post_release_to_flow(flow_url: str, payload: dict, auth_mode='none', bearer_
         headers['Authorization'] = f"Bearer {bearer_token}"
     if shared_secret:
         headers['X-Flow-Secret'] = shared_secret
-    r = requests.post(flow_url, headers=headers, json=payload, timeout=timeout)
+    try:
+        r = requests.post(flow_url, headers=headers, json=payload, timeout=timeout)
+    except requests.RequestException as error:
+        return {"status": "error", "reason": str(error)}
     try:
         r.raise_for_status()
     except Exception as ex:
         return {"status": "error", "code": r.status_code, "text": r.text[:1000]}
     if r.headers.get('content-type','').lower().startswith('application/json'):
-        return r.json()
+        response = r.json()
+        if isinstance(response, dict) and response.get('status') == 'error':
+            return response
+        return response if isinstance(response, dict) else {"status": "unverified", "response": response}
     return {"status": "ok", "text": r.text[:500]}
 
 def compute_cadence_structures(df: pd.DataFrame):
@@ -321,66 +329,28 @@ def compute_cadence_structures(df: pd.DataFrame):
     cadence_by_region = {r: {"last_updated": lu, "next_review_due": plus_one_year(lu)} for r, lu in region_last_map.items()}
     return cadence_by_country, cadence_by_region
 
-def enforce_region_retention(manifest: dict, min_versions_per_region: int = 3) -> dict:
-    """
-    Keep at least N versions for each region touched by releases.
-    Assumes manifest['versions'] is newest-first.
-    """
-    versions = manifest.get("versions", [])
-    if not versions:
-        return manifest
-
-    # Build region -> versions list (newest-first)
-    region_versions = {}
-    for v in versions:
-        for r in v.get("regions_affected", []):
-            if not r:
-                continue
-            region_versions.setdefault(r, []).append(v["version"])
-
-    # Determine versions to keep
-    keep_versions = set()
-
-    # Always keep the series latest
-    latest = manifest.get("latest")
-    if latest:
-        keep_versions.add(latest)
-
-    # Ensure minimum per-region
-    for region, vlist in region_versions.items():
-        keep_versions.update(vlist[:min_versions_per_region])
-
-    # Prune manifest['versions'] accordingly (no file deletions here)
-    pruned = [v for v in versions if v.get("version") in keep_versions]
-    manifest["versions"] = pruned
-    return manifest
-
 SCHEMA_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'schema', 'code_list.schema.json'))
 
 # --- Partial update helper ---
-def apply_partial_update(existing_df: pd.DataFrame, new_df: pd.DataFrame, target_countries: list, mode: str = 'replace-region') -> pd.DataFrame:
-    """
-    Merge new_df into existing_df limited to target_countries.
-    mode='replace-region': drop all existing rows for target_countries, then append all new rows for those countries.
-    mode='upsert': drop existing rows whose (CodeType,Code,Modifier,Country) key appear in new_df (limited to target_countries), then append new rows.
-    """
-    key_cols = ['CodeType','Code','Modifier','Country']
-    existing = existing_df.copy().fillna('')
-    new_part = new_df[new_df['Country'].isin(target_countries)].copy().fillna('')
+def validate_upload_regions(df: pd.DataFrame) -> None:
+    """Prevent explicitly supplied Region from contradicting governed mapping."""
+    for index, row in df.iterrows():
+        country = str(row.get('Country', '')).strip()
+        region = str(row.get('Region', '')).strip()
+        expected = get_region_by_country(country)
+        if not country or not expected:
+            raise ValueError(f'Row {index + 2}: unknown Country {country!r}.')
+        if not region or region != expected:
+            raise ValueError(
+                f'Row {index + 2}: Region {region!r} does not match '
+                f'{country!r} mapping to {expected!r}.')
 
-    if mode == 'replace-region':
-        remaining = existing[~existing['Country'].isin(target_countries)]
-        merged = pd.concat([remaining, new_part], ignore_index=True)
-        return merged
 
-    # upsert
-    def rowkey(s):
-        return tuple(str(s.get(k, '')) for k in key_cols)
-    new_keys = set(new_part.apply(rowkey, axis=1))
-    mask_match = existing.apply(lambda r: rowkey(r) in new_keys, axis=1)
-    remaining = existing[~mask_match]
-    merged = pd.concat([remaining, new_part], ignore_index=True)
-    return merged
+def checked_region_merge(existing_entries, incoming_df, target_region, mode):
+    validate_upload_regions(incoming_df)
+    existing_df = pd.DataFrame(existing_entries)
+    return merge_region(existing_df, incoming_df, target_region, mode)
+
 
 do_release = st.button("Validate & Release")
 if do_release:
@@ -395,10 +365,12 @@ if do_release:
             excel_buf = io.BytesIO(content)
             sheet = 'Code List (All Countries)'
             try:
-                df_new = pd.read_excel(excel_buf, sheet_name=sheet, engine='openpyxl')
+                df_new = pd.read_excel(excel_buf, sheet_name=sheet, engine='openpyxl',
+                                       dtype={'Code': object, 'Co.de': object, 'Modifier': object})
             except Exception:
                 excel_buf.seek(0)
-                df_new = pd.read_excel(excel_buf, engine='openpyxl')
+                df_new = pd.read_excel(excel_buf, engine='openpyxl',
+                                       dtype={'Code': object, 'Co.de': object, 'Modifier': object})
             for c in ORTHO_TEMPLATE_COLS:
                 if c not in df_new.columns:
                     df_new[c] = pd.NA
@@ -406,15 +378,10 @@ if do_release:
 
             # Normalize / coerce types for schema compliance
             df_new['Last Updated'] = pd.to_datetime(df_new['Last Updated'], errors='coerce').dt.strftime('%Y-%m-%d').fillna('')
-            def to_str(v):
-                import pandas as pd
-                if pd.isna(v):
-                    return ''
-                s = str(v)
-                return s[:-2] if s.endswith('.0') else s
-            for col in ['Co.de','Code','Modifier','Country','Region','CodeType','Therapy Area','Device Series','Description','Taxonomy']:
+            for col in ['Co.de','Code','Modifier','Country','Region','CodeType',
+                        'Therapy Area','Device Series','Description','Taxonomy']:
                 if col in df_new.columns:
-                    df_new[col] = df_new[col].map(to_str)
+                    df_new[col] = df_new[col].map(normalize_code)
 
             # --- Normalize Country to ISO3 and auto-fill Region ---
             # Capture raw country values to report unmapped items later
@@ -459,7 +426,8 @@ if do_release:
                             "Some uploaded Country values could **not** be mapped to ISO‑3 via `region_map.csv`:\n\n"
                             + "- " + "\n- ".join(failed_inputs) + "\n\n"
                             + "Please update `registry/region_map.csv` (add ISO2/Name/Aliases), then retry."
-                        ) + st.stop()
+                        )
+                        st.stop()
 
             # Validate mapping coverage
             if 'Country' in df_new.columns:
@@ -470,7 +438,8 @@ if do_release:
                         "Some countries are not mapped to a Region in `registry/region_map.csv`: "
                         + ", ".join(unmapped)
                         + ". Please update the mapping before uploading new countries and regions."
-                    ) + st.stop()
+                    )
+                    st.stop()
 
             # Partial region logic
             target_region = (target_region_ui or '').strip() if upload_scope == 'Region subset' else ''
@@ -498,32 +467,29 @@ if do_release:
                     st.error(
                         'Region subset selected but region not determined. Choose a Region or include it in the upload rows.')
                     st.stop()
-                target_countries = sorted({c for _, (c, rgn) in df_new[['Country', 'Region']].dropna().iterrows() if
-                                           str(rgn) == target_region})
-                if not target_countries:
-                    st.error(f"No countries found in upload for region '{target_region}'.")
+                try:
+                    work_df = checked_region_merge(entries, df_new, target_region, merge_mode)
+                except ValueError as error:
+                    st.error(str(error))
                     st.stop()
-
-                regions_in_upload = sorted({r for r in df_new['Region'].unique() if r})
-                if len(regions_in_upload) > 1:
-                    st.error(
-                        f"Upload contains multiple regions {regions_in_upload}. "
-                        "Region Subset uploads must contain exactly one region."
-                    )
-                    st.stop()
-
-                if entries:
-                    existing_df = pd.DataFrame(entries)
-                    work_df = apply_partial_update(existing_df, df_new, target_countries, merge_mode)
-                else:
-                    work_df = df_new.copy()
             else:
+                try:
+                    validate_upload_regions(df_new)
+                except ValueError as error:
+                    st.error(str(error))
+                    st.stop()
                 work_df = df_new
 
             # Build canonical from merged (work_df) and proceed
             meta = {"therapy_area": therapy, "device_series": device_series, "source_workbook": uploaded.name,
                     "source_sheet": sheet}
             new_json = df_to_canonical_json(work_df, meta)
+            if upload_scope == 'Region subset':
+                try:
+                    validate_unchanged_regions(entries, new_json['entries'], target_region)
+                except ValueError as error:
+                    st.error(str(error))
+                    st.stop()
             errs = validate_json(new_json, SCHEMA_PATH)
 
             if errs:
@@ -547,7 +513,15 @@ if do_release:
                     work_df.to_excel(w, sheet_name='Code List (All Countries)', index=False)  # not df_new
 
                 cadence_by_country, cadence_by_region = compute_cadence_structures(work_df)
-                snap_json, snap_excel = new_release(base_folder, new_json, excel_latest, change_summary)
+                regions_affected = ([target_region] if upload_scope == 'Region subset'
+                                    else sorted({r.get('Region', '') for r in new_json['entries'] if r.get('Region')}))
+                countries_affected = (sorted({r.get('Country', '') for r in df_new.to_dict('records') if r.get('Country')})
+                                      if upload_scope == 'Region subset'
+                                      else sorted({r.get('Country', '') for r in new_json['entries'] if r.get('Country')}))
+                snap_json, snap_excel = new_release(
+                    base_folder, new_json, excel_latest, change_summary,
+                    regions_affected=regions_affected, countries_affected=countries_affected,
+                    cadence_by_country=cadence_by_country, cadence_by_region=cadence_by_region)
 
                 # Index + country slices
                 index = build_index(new_json)
@@ -565,29 +539,8 @@ if do_release:
                     }
                     write_json(os.path.join(base_folder, 'country-slices', f'{ctry}.json'), slice_obj)
 
-                # Update manifest: tag regions_affected for this version, cadence, and enforce per-region retention
-                manifest = read_json(manifest_path) if os.path.exists(manifest_path) else {}
+                manifest = read_json(manifest_path)
 
-                # 1) Which regions were affected by THIS release
-                if upload_scope == 'Region subset':
-                    regions_affected = [target_region]
-                else:
-                    regions_affected = sorted({e.get("Region", "") for e in new_json["entries"] if e.get("Region")})
-
-                # 2) Stamp regions_affected into the newest version entry (versions[0])
-                if manifest.get("versions"):
-                    manifest["versions"][0]["regions_affected"] = regions_affected
-
-                # 3) Cadence maps (as before)
-                manifest['cadence_by_country'] = cadence_by_country
-                manifest['cadence_by_region'] = cadence_by_region
-
-                # 4) Enforce >= 3 versions per region
-                manifest = enforce_region_retention(manifest, min_versions_per_region=3)
-
-                write_json(manifest_path, manifest)
-
-                # Power Automate HTTP
                 payload = {
                     'therapy_area': therapy,
                     'device_series': device_series,
@@ -609,9 +562,14 @@ if do_release:
                 }
                 notify = post_release_to_flow(POST_RELEASE_FLOW_URL, payload, auth_mode=AUTH_MODE, bearer_token=BEARER_TOKEN, shared_secret=FLOW_SHARED_SECRET, timeout=TIMEOUT_SECONDS)
 
-                st.success("Release completed.")
+                if notify.get('status') == 'skipped':
+                    st.warning('Local release saved; SharePoint publication was not attempted.')
+                elif notify.get('status') == 'error':
+                    st.error('Local release saved; SharePoint publication failed.')
+                else:
+                    st.info('Local release saved; verify SharePoint publication status independently.')
                 st.info(f"Post-release flow response: {notify}")
-                st.rerun()
+                # Keep release/publication result visible until the next user action.
 
         elif ext == '.json':
             obj = json.loads(uploaded.read().decode('utf-8'))
@@ -661,7 +619,8 @@ if do_release:
                                 "Some uploaded Country values could **not** be mapped to ISO‑3 via `region_map.csv`:\n\n"
                                 + "- " + "\n- ".join(failed_inputs) + "\n\n"
                                 + "Please update `registry/region_map.csv` (add ISO2/Name/Aliases), then retry."
-                            ) + st.stop()
+                            )
+                        st.stop()
 
                 # Validate region mapping coverage
                 if 'Country' in df_new.columns:
@@ -673,7 +632,8 @@ if do_release:
                                 "Some countries are not mapped to a Region in `registry/region_map.csv`: "
                                     + ", ".join(unmapped)
                                     + ". Please update the mapping before uploading new countries and regions."
-                                ) + st.stop()
+                                )
+                        st.stop()
 
                 # - Handling region logic
                 target_region = (target_region_ui or '').strip() if upload_scope == 'Region subset' else ''
@@ -702,26 +662,40 @@ if do_release:
                         st.error(
                             'Region subset selected but region not determined. Choose a Region or include it in the upload rows.')
                         st.stop()
-                    target_countries = sorted({c for _, (c, rgn) in df_new[['Country', 'Region']].dropna().iterrows() if
-                                               str(rgn) == target_region})
-                    if not target_countries:
-                        st.error(f"No countries found in upload for region '{target_region}'.")
+                    try:
+                        work_df = checked_region_merge(entries, df_new, target_region, merge_mode)
+                    except ValueError as error:
+                        st.error(str(error))
                         st.stop()
 
-                    if entries:
-                        existing_df = pd.DataFrame(entries)
-                        work_df = apply_partial_update(existing_df, df_new, target_countries, merge_mode)
-                    else:
-                        work_df = df_new.copy()
-
-                    # Create canonical from merged
-                    meta = {"therapy_area": therapy, "device_series": device_series}
+                    meta = {**(canon.get('metadata', {}) if canon else {}),
+                            **obj.get('metadata', {}),
+                            'therapy_area': therapy, 'device_series': device_series}
                     new_json = df_to_canonical_json(work_df, meta)
                 else:
-                    # Full replace from provided JSON
-                    new_json = obj
+                    try:
+                        validate_upload_regions(df_new)
+                    except ValueError as error:
+                        st.error(str(error))
+                        st.stop()
+                    work_df = df_new
+                    meta = {**obj.get('metadata', {}),
+                            'therapy_area': therapy, 'device_series': device_series}
+                    new_json = df_to_canonical_json(work_df, meta)
+
+                if upload_scope == 'Region subset':
+                    try:
+                        validate_unchanged_regions(entries, new_json['entries'], target_region)
+                    except ValueError as error:
+                        st.error(str(error))
+                        st.stop()
+                final_errors = validate_json(new_json, SCHEMA_PATH)
+                if final_errors:
+                    st.error('Merged JSON failed schema validation:')
+                    st.code('\n'.join(final_errors))
+                    st.stop()
                 old_entries = canon.get('entries', []) if canon else []
-                diffs = diff_entries(old_entries, obj['entries'])
+                diffs = diff_entries(old_entries, new_json['entries'])
                 with st.expander("Diff preview"):
                     st.write("Added:", len(diffs['added']))
                     st.write("Removed:", len(diffs['removed']))
@@ -737,39 +711,31 @@ if do_release:
                     work_df.to_excel(w, sheet_name='Code List (All Countries)', index=False)
 
                 cadence_by_country, cadence_by_region = compute_cadence_structures(work_df)
-                snap_json, snap_excel = new_release(base_folder, obj, excel_latest, change_summary)
-                index = build_index(obj)
+                regions_affected = ([target_region] if upload_scope == 'Region subset'
+                                    else sorted({r.get('Region', '') for r in new_json['entries'] if r.get('Region')}))
+                countries_affected = (sorted({r.get('Country', '') for r in df_new.to_dict('records') if r.get('Country')})
+                                      if upload_scope == 'Region subset'
+                                      else sorted({r.get('Country', '') for r in new_json['entries'] if r.get('Country')}))
+                snap_json, snap_excel = new_release(
+                    base_folder, new_json, excel_latest, change_summary,
+                    regions_affected=regions_affected, countries_affected=countries_affected,
+                    cadence_by_country=cadence_by_country, cadence_by_region=cadence_by_region)
+                index = build_index(new_json)
                 write_json(os.path.join(base_folder, 'search-index.json'), index)
 
-                countries = sorted({e.get('Country','') for e in obj['entries'] if e.get('Country','')})
+                countries = sorted({e.get('Country','') for e in new_json['entries'] if e.get('Country','')})
                 for ctry in countries:
-                    slice_entries = [e for e in obj['entries'] if e.get('Country','') == ctry]
+                    slice_entries = [e for e in new_json['entries'] if e.get('Country','') == ctry]
                     slice_obj = {
-                        'metadata': {**obj['metadata'], 'country': ctry,
+                        'metadata': {**new_json['metadata'], 'country': ctry,
                                      'last_updated_country': cadence_by_country.get(ctry, {}).get('last_updated'),
                                      'next_review_due_country': cadence_by_country.get(ctry, {}).get('next_review_due')},
-                        'columns': obj['columns'],
+                        'columns': new_json['columns'],
                         'entries': slice_entries
                     }
                     write_json(os.path.join(base_folder, 'country-slices', f'{ctry}.json'), slice_obj)
 
-                # Update manifest: tag regions_affected for this version, cadence, and enforce per-region retention
-                manifest = read_json(manifest_path) if os.path.exists(manifest_path) else {}
-
-                if upload_scope == 'Region subset':
-                    regions_affected = [target_region]
-                else:
-                    regions_affected = sorted({e.get("Region", "") for e in new_json["entries"] if e.get("Region")})
-
-                if manifest.get("versions"):
-                    manifest["versions"][0]["regions_affected"] = regions_affected
-
-                manifest['cadence_by_country'] = cadence_by_country
-                manifest['cadence_by_region'] = cadence_by_region
-
-                manifest = enforce_region_retention(manifest, min_versions_per_region=3)
-
-                write_json(manifest_path, manifest)
+                manifest = read_json(manifest_path)
 
                 payload = {
                     'therapy_area': therapy,
@@ -792,9 +758,14 @@ if do_release:
                 }
                 notify = post_release_to_flow(POST_RELEASE_FLOW_URL, payload, auth_mode=AUTH_MODE, bearer_token=BEARER_TOKEN, shared_secret=FLOW_SHARED_SECRET, timeout=TIMEOUT_SECONDS)
 
-                st.success("Release completed.")
+                if notify.get('status') == 'skipped':
+                    st.warning('Local release saved; SharePoint publication was not attempted.')
+                elif notify.get('status') == 'error':
+                    st.error('Local release saved; SharePoint publication failed.')
+                else:
+                    st.info('Local release saved; verify SharePoint publication status independently.')
                 st.info(f"Post-release flow response: {notify}")
-                st.rerun()
+                # Keep release/publication result visible until the next user action.
 
 # === Region-level "Next Review Due" display ===
 st.subheader("Next review due — by Region")

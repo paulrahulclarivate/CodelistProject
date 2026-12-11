@@ -1,5 +1,7 @@
 import pandas as pd
 import os, json, re
+import math
+import numbers
 
 ORTHO_TEMPLATE_COLS = [
   'Client Name','Therapy Area','Device Series','Country','Region','Taxonomy',
@@ -132,8 +134,28 @@ def get_region_by_country(country: str) -> str:
     return COUNTRY_TO_REGION.get(iso3, '')
 
 
+def normalize_code(value) -> str:
+    """Preserve code text exactly (apart from surrounding whitespace).
+
+    Convert numeric integral cells without decimal suffixes; never strip digits
+    from an original string. Excel numeric cells cannot restore leading zeros.
+    """
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return ''
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, numbers.Real):
+        if not math.isfinite(value):
+            return ''
+        return str(int(value)) if float(value).is_integer() else str(value)
+    return str(value).strip()
+
+
 def normalize_excel_to_df(xlsx_path: str, sheet: str) -> pd.DataFrame:
-    df = pd.read_excel(xlsx_path, sheet_name=sheet, engine='openpyxl')
+    df = pd.read_excel(xlsx_path, sheet_name=sheet, engine='openpyxl',
+                       dtype={'Code': object, 'Co.de': object, 'Modifier': object})
     df = df.dropna(how='all')
     for c in ORTHO_TEMPLATE_COLS:
         if c not in df.columns:
@@ -156,9 +178,12 @@ def normalize_excel_to_df(xlsx_path: str, sheet: str) -> pd.DataFrame:
         )
     df['Last Updated'] = pd.to_datetime(df['Last Updated'], errors='coerce').dt.strftime('%Y-%m-%d')
 
+    for c in ('Code', 'Co.de', 'Modifier'):
+        df[c] = df[c].map(normalize_code)
+
     def derive(row):
-        code = str(row.get('Code') or '')
-        co_de = str(row.get('Co.de') or '')
+        code = normalize_code(row.get('Code'))
+        co_de = normalize_code(row.get('Co.de'))
         return co_de.replace('.', '') if co_de and (not code or code.replace('.','') != co_de.replace('.','')) else code
     df['Code'] = df.apply(derive, axis=1)
 
@@ -197,7 +222,7 @@ def df_to_canonical_json(df: pd.DataFrame, meta: dict) -> dict:
                  'Therapy Area','Device Series','Description','Taxonomy']
     for col in cols_text:
         if col in df.columns:
-            df[col] = df[col].apply(lambda v: '' if pd.isna(v) else str(v).rstrip('.0'))
+            df[col] = df[col].map(normalize_code)
 
     last_updated = df['Last Updated'].dropna().max() if not df.empty else None
     meta = {**meta}
